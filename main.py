@@ -1,15 +1,22 @@
 import os
 from datetime import datetime, timedelta
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from passlib.context import CryptContext
 import jwt
+
 from database import get_db_connection
+from aegis.bogota_data import BOGOTA_NODES, get_zones_geojson
+from aegis.models import ChatRequest, ChatResponse, RouteComparison, RouteRequest
+from aegis.routing import calculate_safe_route
+from aegis.chatbot import handle_chat
 
-app = FastAPI(title="SecureMapp API", version="1.0.0")
+load_dotenv()
 
-# Permitir peticiones desde tu app de Expo (Web y Móvil)
+app = FastAPI(title="SecureMapp API + IA-AEGIS", version="2.0.0")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -55,6 +62,14 @@ class MedicalInfoRequest(BaseModel):
     conditions: str = ""
     medications: str = ""
 
+class CreateReportRequest(BaseModel):
+    usuario_id: int
+    category: str
+    description: str = ""
+    latitude: float
+    longitude: float
+    isAnonymous: bool = False
+
 # --- UTILIDAD JWT ---
 def create_token(user_id: int, email: str):
     payload = {
@@ -64,10 +79,15 @@ def create_token(user_id: int, email: str):
     }
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
-# --- RUTAS ---
+# --- RUTAS GENERALES ---
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "SecureMapp API corriendo al 100%"}
+    has_gemini = bool(os.getenv("GEMINI_API_KEY", "").strip())
+    return {
+        "status": "ok",
+        "message": "SecureMapp API + IA-AEGIS corriendo al 100%",
+        "ai_engine": "gemini" if has_gemini else "local_fallback"
+    }
 
 @app.post("/api/register")
 def register(user: RegisterRequest):
@@ -251,19 +271,12 @@ def save_medical_info(user_id: int, data: MedicalInfoRequest):
         cursor.close()
         conn.close()
 
-class CreateReportRequest(BaseModel):
-    usuario_id: int
-    category: str
-    description: str = ""
-    latitude: float
-    longitude: float
-    isAnonymous: bool = False
-
 @app.post("/api/reports")
 def create_report(data: CreateReportRequest):
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
+        cursor.execute("DELETE FROM reportes WHERE created_at < (NOW() - INTERVAL 1 HOUR)")
         query = """
             INSERT INTO reportes (usuario_id, category, description, latitude, longitude, is_anonymous)
             VALUES (%s, %s, %s, %s, %s, %s)
@@ -290,11 +303,15 @@ def get_reports():
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
     try:
+        cursor.execute("DELETE FROM reportes WHERE created_at < (NOW() - INTERVAL 1 HOUR)")
+        conn.commit()
+
         query = """
             SELECT r.id, r.category, r.description, r.latitude, r.longitude, r.is_anonymous, r.created_at,
                    u.username
             FROM reportes r
             JOIN usuarios u ON r.usuario_id = u.id
+            WHERE r.created_at >= (NOW() - INTERVAL 1 HOUR)
             ORDER BY r.created_at DESC
         """
         cursor.execute(query)
@@ -336,3 +353,38 @@ def get_safety_points():
     finally:
         cursor.close()
         conn.close()
+
+# --- RUTAS DE IA-AEGIS (ZONAS DE COLOR, RUTAS SEGURAS Y CHATBOT) ---
+@app.get("/api/zones")
+def get_zones():
+    return {
+        "zones": get_zones_geojson(),
+        "nodes": [
+            {
+                "id": n["id"],
+                "name": n["name"],
+                "localidad": n["localidad"],
+                "lat": n["lat"],
+                "lng": n["lng"],
+            }
+            for n in BOGOTA_NODES
+        ],
+    }
+
+@app.post("/api/routes", response_model=RouteComparison)
+def post_route(payload: RouteRequest):
+    try:
+        return calculate_safe_route(
+            origin_query=payload.origin,
+            destination_query=payload.destination,
+            preference=payload.preference,
+            avoid_red_zones=payload.avoid_red_zones,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+@app.post("/api/chat", response_model=ChatResponse)
+def post_chat(payload: ChatRequest):
+    if not payload.message.strip():
+        raise HTTPException(status_code=400, detail="El mensaje no puede estar vacío.")
+    return handle_chat(payload.message, payload.history)
